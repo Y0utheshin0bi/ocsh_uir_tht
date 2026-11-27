@@ -1,0 +1,63 @@
+/*
+ * ocsh : mini-shell en C (Systèmes d'Exploitation -- UIR/ESIN)
+ *
+ * Appels système utilisés directement : fork, execvp, waitpid, pipe, dup2,
+ * open, close, chdir, getcwd, sigaction, kill/_exit.
+ *
+ * Jalons couverts :
+ *  1. REPL : lecture -> découpage -> fork() -> execvp() -> wait()
+ *  2. Builtins + alias de la table ; redirections > >> < via dup2
+ *  3. Pipes "->" (pipe) ; arrière-plan & ; signaux SIGINT / SIGCHLD
+ *  4. Variables : $VAR ${VAR} export $? $! $$
+ *  5. Substitution $(...) et `...` ; ~/.ocshrc ; historique ; complétion
+ *  6. Mode script : ocsh script.ocs (if / for / while) ; jobs
+ */
+/* [C00 · Historique] git log --oneline, du plus ancien au plus récent */
+/* [C01 · Youssef] chore: init du projet (includes, constantes, état global, buffer dynamique) */
+/* [C00 · Historique] fin de l'historique -------------------------------- */
+#define _GNU_SOURCE
+#include <ctype.h>
+#include <errno.h>
+#include <fcntl.h>
+#include <limits.h>
+#include <signal.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <sys/types.h>
+#include <sys/wait.h>
+#include <unistd.h>
+
+
+/* [C01 · Youssef] constantes : tailles maximales des tables (tokens, jobs, historique, variables, alias) */
+#define MAXARGS 128
+#define MAXCMD 16
+#define MAXTOK 512
+#define MAXJOBS 64
+#define MAXHIST 1000
+#define MAXVARS 256
+#define MAXALIAS 64
+
+/* ------------------------------------------------------------------ */
+/* État global                                                         */
+/* ------------------------------------------------------------------ */
+static int last_status = 0;      /* $?  */
+static pid_t last_bg_pid = 0;    /* $!  */
+static int interactive = 0;
+
+/* [C01 · Youssef] buffer dynamique réutilisé par le lexer, expand et run_capture */
+/* ---------- petit buffer dynamique ---------- */
+typedef struct { char *p; size_t n, cap; } buf_t;
+
+static void b_add(buf_t *b, const char *s, size_t k) {
+    if (b->n + k + 1 > b->cap) {
+        b->cap = (b->n + k + 1) * 2;
+        b->p = realloc(b->p, b->cap);
+        if (!b->p) { perror("realloc"); exit(1); }
+    }
+    memcpy(b->p + b->n, s, k);
+    b->n += k;
+    b->p[b->n] = '\0';
+}
+static void b_ch(buf_t *b, char c) { b_add(b, &c, 1); }
+
