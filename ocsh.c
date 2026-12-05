@@ -24,6 +24,7 @@
 /* [C09 · Omar] feat(script): mode script (if / for / while) et builtin source */
 /* [C10 · Youssef] feat(editeur): éditeur de ligne termios (flèches, historique, Ctrl-A/E/K/U/W/L) */
 /* [C11 · Anass] feat(prompt): prompt user@host:chemin, couleurs ANSI, ~/.ocshrc */
+/* [C12 · Omar] feat(completion): complétion Tab (commandes, fichiers, affichage en colonnes) */
 /* [C00 · Historique] fin de l'historique -------------------------------- */
 #define _GNU_SOURCE
 #include <ctype.h>
@@ -34,7 +35,9 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <dirent.h>  /* [C12 · Omar] opendir / readdir : complétion */
 #include <sys/ioctl.h>  /* [C10 · Youssef] ioctl : taille du terminal */
+#include <sys/stat.h>  /* [C12 · Omar] stat : fichier ou dossier ? */
 #include <sys/types.h>
 #include <termios.h>  /* [C10 · Youssef] termios : mode brut */
 #include <sys/wait.h>
@@ -1035,6 +1038,141 @@ static void ed_set(ed_t *e, const char *s) {
     e->len = e->pos = strlen(e->buf);
 }
 
+/* [C12 · Omar] complétion Tab : candidats (commandes ou fichiers), préfixe commun, affichage en colonnes */
+/* ---------- complétion avec Tab ---------- */
+typedef struct { char *v[MAXCAND]; int n; } cands_t;
+
+static void cand_add(cands_t *c, const char *s) {
+    if (c->n >= MAXCAND) return;
+    for (int i = 0; i < c->n; i++) if (!strcmp(c->v[i], s)) return;
+    c->v[c->n++] = strdup(s);
+}
+
+static int cmp_str(const void *a, const void *b) {
+    return strcmp(*(char *const *)a, *(char *const *)b);
+}
+
+static int is_forbidden(const char *n) {
+    for (int k = 0; k < NF; k++) if (!strcmp(n, forbidden[k].bash)) return 1;
+    return 0;
+}
+
+static void complete_cmd(cands_t *c, const char *pre) {
+    size_t l = strlen(pre);
+    for (int i = 0; i < NB; i++)
+        if (strcmp(builtins[i].name, ".") && !strncmp(builtins[i].name, pre, l)) cand_add(c, builtins[i].name);
+    for (int i = 0; i < NA; i++)
+        if (!strncmp(aliases[i].oc, pre, l)) cand_add(c, aliases[i].oc);
+    for (int i = 0; i < nualias; i++)
+        if (!strncmp(ualias[i].name, pre, l)) cand_add(c, ualias[i].name);
+    const char *path = getenv("PATH");
+    if (!path || l == 0) return;                 /* sans préfixe : trop de résultats */
+    char *pc = strdup(path), *save = NULL;
+    for (char *d = strtok_r(pc, ":", &save); d; d = strtok_r(NULL, ":", &save)) {
+        DIR *dir = opendir(d);
+        if (!dir) continue;
+        struct dirent *de;
+        while ((de = readdir(dir))) {
+            if (strncmp(de->d_name, pre, l) || is_forbidden(de->d_name)) continue;
+            char full[PATH_MAX];
+            snprintf(full, sizeof full, "%s/%s", d, de->d_name);
+            if (access(full, X_OK) == 0) cand_add(c, de->d_name);
+        }
+        closedir(dir);
+    }
+    free(pc);
+}
+
+static void complete_file(cands_t *c, const char *word) {
+    char dir[PATH_MAX], real[PATH_MAX], full[PATH_MAX * 2];
+    const char *slash = strrchr(word, '/'), *pre = word;
+    size_t dl = 0;
+    if (slash) { dl = (size_t)(slash - word) + 1; pre = slash + 1; }
+    if (dl >= sizeof dir) return;
+    memcpy(dir, word, dl);
+    dir[dl] = '\0';
+    const char *home = getenv("HOME");
+    if (dl >= 2 && dir[0] == '~' && dir[1] == '/' && home) snprintf(real, sizeof real, "%s/%s", home, dir + 2);
+    else snprintf(real, sizeof real, "%s", dl ? dir : ".");
+    DIR *d = opendir(real);
+    if (!d) return;
+    size_t pl = strlen(pre);
+    struct dirent *de;
+    while ((de = readdir(d))) {
+        if (de->d_name[0] == '.' && pre[0] != '.') continue;
+        if (strncmp(de->d_name, pre, pl)) continue;
+        snprintf(full, sizeof full, "%s/%s", real, de->d_name);
+        struct stat st;
+        int isdir = (stat(full, &st) == 0 && S_ISDIR(st.st_mode));
+        snprintf(full, sizeof full, "%s%s%s", dir, de->d_name, isdir ? "/" : "");
+        cand_add(c, full);
+    }
+    closedir(d);
+}
+
+static void ed_complete(ed_t *e) {
+    size_t start = e->pos;
+    while (start > 0 && !isspace((unsigned char)e->buf[start - 1])) start--;
+    char word[LINEMAX];
+    memcpy(word, e->buf + start, e->pos - start);
+    word[e->pos - start] = '\0';
+
+    /* position "commande" : début de ligne ou juste après -> */
+    size_t k = start;
+    while (k > 0 && isspace((unsigned char)e->buf[k - 1])) k--;
+    int first = (k == 0) || (k >= 2 && e->buf[k - 2] == '-' && e->buf[k - 1] == '>');
+
+    cands_t c;
+    c.n = 0;
+    if (first && !strchr(word, '/') && word[0] != '.' && word[0] != '~') complete_cmd(&c, word);
+    else complete_file(&c, word);
+
+    if (c.n == 0) { wrs("\a"); return; }
+    qsort(c.v, (size_t)c.n, sizeof c.v[0], cmp_str);
+
+    char common[PATH_MAX];
+    snprintf(common, sizeof common, "%s", c.v[0]);
+    for (int i = 1; i < c.n; i++) {
+        size_t j = 0;
+        while (common[j] && common[j] == c.v[i][j]) j++;
+        common[j] = '\0';
+    }
+    size_t wl = strlen(word), cl = strlen(common);
+    if (cl > wl || c.n == 1) {
+        ed_erase(e, start, e->pos);
+        ed_insert(e, common, cl);
+        if (c.n == 1 && common[cl - 1] != '/') ed_insert(e, " ", 1);
+    } else {                                      /* plusieurs choix : on les affiche */
+        size_t maxw = 0;
+        for (int i = 0; i < c.n; i++) {
+            const char *b = strrchr(c.v[i], '/');
+            b = (b && b[1]) ? b + 1 : c.v[i];
+            if (b[strlen(b) - 1] == '/' && b == c.v[i]) b = c.v[i];
+            size_t w = (size_t)cp_count(b, strlen(b));
+            if (w > maxw) maxw = w;
+        }
+        int cols = term_cols();
+        int per = cols / (int)(maxw + 2);
+        if (per < 1) per = 1;
+        wrs("\r\n");
+        for (int i = 0; i < c.n; i++) {
+            const char *s = c.v[i];
+            size_t sl = strlen(s);
+            const char *b = s;
+            for (const char *q = s; q < s + sl; q++) if (*q == '/' && q + 1 < s + sl) b = q + 1;
+            if (use_color && sl > 0 && s[sl - 1] == '/') { wrs("\033[1;34m"); wrs(b); wrs("\033[0m"); }
+            else wrs(b);
+            if ((i + 1) % per == 0 || i == c.n - 1) wrs("\r\n");
+            else {
+                size_t pad = maxw + 2 - (size_t)cp_count(b, strlen(b));
+                while (pad--) wrs(" ");
+            }
+        }
+        e->oldrow = 0;
+    }
+    for (int i = 0; i < c.n; i++) free(c.v[i]);
+}
+
 /* [C10 · Youssef] boucle de saisie (touches, flèches, historique) et read_line avec repli sans terminal */
 static int key(void) {                            /* lit un octet, -1 si erreur/EOF */
     unsigned char c;
@@ -1084,6 +1222,8 @@ static char *edit_line(const char *prompt) {
             while (f > 0 && !isspace((unsigned char)e.buf[f - 1])) f--;
             ed_erase(&e, f, e.pos);
         } else if (c == 12) { wrs("\033[H\033[2J"); e.oldrow = 0; }                   /* Ctrl-L */
+        /* [C12 · Omar] touche Tab branchée sur la complétion */
+        else if (c == 9) ed_complete(&e);                                             /* Tab */
         else if (c == 27) {                                                           /* séquences ESC */
             int c2 = key();
             if (c2 == '[' || c2 == 'O') {
