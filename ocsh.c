@@ -23,6 +23,7 @@
 /* [C08 · Omar] feat(subst): substitution de commandes $(...) et `...` */
 /* [C09 · Omar] feat(script): mode script (if / for / while) et builtin source */
 /* [C10 · Youssef] feat(editeur): éditeur de ligne termios (flèches, historique, Ctrl-A/E/K/U/W/L) */
+/* [C11 · Anass] feat(prompt): prompt user@host:chemin, couleurs ANSI, ~/.ocshrc */
 /* [C00 · Historique] fin de l'historique -------------------------------- */
 #define _GNU_SOURCE
 #include <ctype.h>
@@ -55,6 +56,8 @@
 static int last_status = 0;      /* $?  */
 static pid_t last_bg_pid = 0;    /* $!  */
 static int interactive = 0;
+/* [C11 · Anass] drapeau couleurs : actif seulement sur un vrai terminal et sans NO_COLOR */
+static int use_color = 0;        /* couleurs ANSI (terminal + pas de NO_COLOR) */
 
 /* [C01 · Youssef] buffer dynamique réutilisé par le lexer, expand et run_capture */
 /* ---------- petit buffer dynamique ---------- */
@@ -541,6 +544,13 @@ static void resolve(cmd_t *c) {
     for (int k = 0; k < NA; k++) {
         if (!strcmp(c->argv[0], aliases[k].oc)) {
             c->argv[0] = (char *)aliases[k].bash;
+            /* [C11 · Anass] list -> ls reçoit --color=auto quand les couleurs sont actives */
+            /* list -> ls avec couleurs (auto : désactivées si la sortie n'est pas un terminal) */
+            if (use_color && !strcmp(aliases[k].bash, "ls") && c->argc + 1 < MAXARGS) {
+                memmove(&c->argv[2], &c->argv[1], c->argc * sizeof(char *)); /* garde le NULL final */
+                c->argv[1] = "--color=auto";
+                c->argc++;
+            }
             break;
         }
     }
@@ -1131,5 +1141,36 @@ static char *read_line(const char *prompt) {
     }
     if (k > 0 && ln[k - 1] == '\n') ln[k - 1] = '\0';
     return ln;
+}
+
+/* [C11 · Anass] prompt dynamique user@host:chemin (~ pour HOME), en couleur si use_color */
+/* prompt : ocsh:~/chemin>  (le répertoire courant est affiché) */
+static void make_prompt(char *out, size_t n) {
+    char cwd[PATH_MAX], host[256], shown[PATH_MAX + 2];
+    const char *home = getenv("HOME");
+    const char *user = getenv("USER");
+    if (!user) user = "user";
+    if (gethostname(host, sizeof host) < 0) snprintf(host, sizeof host, "ocsh");
+    host[sizeof host - 1] = '\0';
+    if (!getcwd(cwd, sizeof cwd)) snprintf(cwd, sizeof cwd, "?");
+    size_t hl = home ? strlen(home) : 0;
+    if (hl > 1 && !strncmp(cwd, home, hl) && (cwd[hl] == '/' || cwd[hl] == '\0'))
+        snprintf(shown, sizeof shown, "~%s", cwd + hl);
+    else
+        snprintf(shown, sizeof shown, "%s", cwd);
+    if (use_color)
+        snprintf(out, n, "ocsh:\033[1;32m%s@%s\033[0m:\033[1;34m%s\033[0m> ", user, host, shown);
+    else
+        snprintf(out, n, "ocsh:%s@%s:%s> ", user, host, shown);
+}
+
+
+/* [C11 · Anass] chargement de ~/.ocshrc au démarrage interactif */
+static void load_rc(void) {
+    const char *h = getenv("HOME");
+    if (!h) return;
+    char path[PATH_MAX];
+    snprintf(path, sizeof path, "%s/.ocshrc", h);
+    if (access(path, R_OK) == 0) run_script(path);
 }
 
