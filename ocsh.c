@@ -22,6 +22,7 @@
 /* [C07 · Youssef] feat(variables): $VAR ${VAR} $? $! $$, export, unset, affectations VAR=valeur */
 /* [C08 · Omar] feat(subst): substitution de commandes $(...) et `...` */
 /* [C09 · Omar] feat(script): mode script (if / for / while) et builtin source */
+/* [C10 · Youssef] feat(editeur): éditeur de ligne termios (flèches, historique, Ctrl-A/E/K/U/W/L) */
 /* [C00 · Historique] fin de l'historique -------------------------------- */
 #define _GNU_SOURCE
 #include <ctype.h>
@@ -32,7 +33,9 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/ioctl.h>  /* [C10 · Youssef] ioctl : taille du terminal */
 #include <sys/types.h>
+#include <termios.h>  /* [C10 · Youssef] termios : mode brut */
 #include <sys/wait.h>
 #include <unistd.h>
 
@@ -897,5 +900,236 @@ static int run_script(const char *path) {
     for (int i = 0; i < n; i++) free(L[i]);
     free(L);
     return st;
+}
+
+/* [C10 · Youssef] éditeur de ligne : mode brut termios, ed_t, rafraîchissement compatible UTF-8 */
+/* ------------------------------------------------------------------ */
+/* Éditeur de ligne (termios) : flèches, historique, Tab, Ctrl-A/E/K... */
+/* Aucune bibliothèque externe : mode brut du terminal + read/write.   */
+/* ------------------------------------------------------------------ */
+#define LINEMAX 4096
+#define MAXCAND 2048
+
+static struct termios orig_tio;
+static int raw_on = 0;
+
+static void raw_off(void) {
+    if (raw_on) { tcsetattr(STDIN_FILENO, TCSADRAIN, &orig_tio); raw_on = 0; }
+}
+
+static int raw_enable(void) {
+    if (tcgetattr(STDIN_FILENO, &orig_tio) < 0) return -1;
+    struct termios t = orig_tio;
+    t.c_iflag &= ~(ICRNL | IXON | BRKINT | INPCK | ISTRIP);
+    t.c_lflag &= ~(ECHO | ICANON | ISIG | IEXTEN);
+    t.c_cc[VMIN] = 1;
+    t.c_cc[VTIME] = 0;
+    if (tcsetattr(STDIN_FILENO, TCSADRAIN, &t) < 0) return -1;
+    raw_on = 1;
+    return 0;
+}
+
+static void wr(const char *s, size_t n) {
+    while (n) {
+        ssize_t k = write(STDOUT_FILENO, s, n);
+        if (k < 0) { if (errno == EINTR) continue; return; }
+        s += k; n -= (size_t)k;
+    }
+}
+static void wrs(const char *s) { wr(s, strlen(s)); }
+
+static int cp_count(const char *s, size_t n) {       /* nombre de caractères UTF-8 */
+    int c = 0;
+    for (size_t i = 0; i < n; i++) if (((unsigned char)s[i] & 0xC0) != 0x80) c++;
+    return c;
+}
+
+/* largeur visible : ignore les séquences ANSI ESC [ ... m (couleurs) */
+static int vis_len(const char *s) {
+    int c = 0;
+    for (size_t i = 0; s[i]; i++) {
+        if (s[i] == '\033' && s[i + 1] == '[') {
+            i += 2;
+            while (s[i] && !(s[i] >= '@' && s[i] <= '~')) i++;
+            if (!s[i]) break;
+            continue;
+        }
+        if (((unsigned char)s[i] & 0xC0) != 0x80) c++;
+    }
+    return c;
+}
+
+static int term_cols(void) {
+    struct winsize w;
+    if (ioctl(STDOUT_FILENO, TIOCGWINSZ, &w) == 0 && w.ws_col > 0) return w.ws_col;
+    return 80;
+}
+
+typedef struct {
+    char buf[LINEMAX];
+    size_t len, pos;
+    int oldrow, plen;
+    const char *prompt;
+} ed_t;
+
+static void ed_refresh(ed_t *e) {
+    int cols = term_cols();
+    char tmp[32];
+    if (e->oldrow > 0) { int k = snprintf(tmp, sizeof tmp, "\033[%dA", e->oldrow); wr(tmp, (size_t)k); }
+    wrs("\r\033[J");
+    wrs(e->prompt);
+    wr(e->buf, e->len);
+    int total = e->plen + cp_count(e->buf, e->len);
+    if (total > 0 && total % cols == 0) wrs("\n\r");
+    int endrow = total / cols;
+    int cur = e->plen + cp_count(e->buf, e->pos);
+    int rpos = cur / cols, col = cur % cols;
+    if (endrow > rpos) { int k = snprintf(tmp, sizeof tmp, "\033[%dA", endrow - rpos); wr(tmp, (size_t)k); }
+    wrs("\r");
+    if (col > 0) { int k = snprintf(tmp, sizeof tmp, "\033[%dC", col); wr(tmp, (size_t)k); }
+    e->oldrow = rpos;
+}
+
+static void ed_insert(ed_t *e, const char *s, size_t n) {
+    if (e->len + n >= LINEMAX) return;
+    memmove(e->buf + e->pos + n, e->buf + e->pos, e->len - e->pos);
+    memcpy(e->buf + e->pos, s, n);
+    e->pos += n; e->len += n;
+    e->buf[e->len] = '\0';
+}
+
+static void ed_erase(ed_t *e, size_t from, size_t to) {   /* supprime [from, to) */
+    if (to <= from) return;
+    memmove(e->buf + from, e->buf + to, e->len - to);
+    e->len -= to - from;
+    e->buf[e->len] = '\0';
+    if (e->pos >= to) e->pos -= to - from;
+    else if (e->pos > from) e->pos = from;
+}
+
+static size_t prev_cp(ed_t *e, size_t p) {
+    if (p == 0) return 0;
+    p--;
+    while (p > 0 && ((unsigned char)e->buf[p] & 0xC0) == 0x80) p--;
+    return p;
+}
+static size_t next_cp(ed_t *e, size_t p) {
+    if (p >= e->len) return p;
+    p++;
+    while (p < e->len && ((unsigned char)e->buf[p] & 0xC0) == 0x80) p++;
+    return p;
+}
+
+static void ed_set(ed_t *e, const char *s) {
+    snprintf(e->buf, LINEMAX, "%s", s);
+    e->len = e->pos = strlen(e->buf);
+}
+
+/* [C10 · Youssef] boucle de saisie (touches, flèches, historique) et read_line avec repli sans terminal */
+static int key(void) {                            /* lit un octet, -1 si erreur/EOF */
+    unsigned char c;
+    for (;;) {
+        ssize_t k = read(STDIN_FILENO, &c, 1);
+        if (k < 0 && errno == EINTR) continue;
+        return k == 1 ? c : -1;
+    }
+}
+
+/* renvoie NULL à la fin de fichier (Ctrl-D sur ligne vide), "" après Ctrl-C */
+static char *edit_line(const char *prompt) {
+    static ed_t e;
+    e.len = e.pos = 0;
+    e.buf[0] = '\0';
+    e.oldrow = 0;
+    e.prompt = prompt;
+    e.plen = vis_len(prompt);
+    int hidx = nhist;
+    char *saved = NULL, *result = NULL;
+
+    if (raw_enable() < 0) return (char *)-1;      /* pas un vrai terminal : repli */
+    ed_refresh(&e);
+
+    for (;;) {
+        int c = key();
+        if (c < 0) { result = e.len ? strdup(e.buf) : NULL; break; }
+        if (c == '\r' || c == '\n') {
+            e.pos = e.len;
+            ed_refresh(&e);
+            wrs("\r\n");
+            result = strdup(e.buf);
+            break;
+        }
+        if (c == 3) { wrs("^C\r\n"); result = strdup(""); break; }                    /* Ctrl-C */
+        if (c == 4) {                                                                 /* Ctrl-D */
+            if (e.len == 0) { result = NULL; break; }
+            ed_erase(&e, e.pos, next_cp(&e, e.pos));
+        } else if (c == 127 || c == 8) ed_erase(&e, prev_cp(&e, e.pos), e.pos);       /* Retour */
+        else if (c == 1) e.pos = 0;                                                   /* Ctrl-A */
+        else if (c == 5) e.pos = e.len;                                               /* Ctrl-E */
+        else if (c == 11) ed_erase(&e, e.pos, e.len);                                 /* Ctrl-K */
+        else if (c == 21) ed_erase(&e, 0, e.pos);                                     /* Ctrl-U */
+        else if (c == 23) {                                                           /* Ctrl-W */
+            size_t f = e.pos;
+            while (f > 0 && isspace((unsigned char)e.buf[f - 1])) f--;
+            while (f > 0 && !isspace((unsigned char)e.buf[f - 1])) f--;
+            ed_erase(&e, f, e.pos);
+        } else if (c == 12) { wrs("\033[H\033[2J"); e.oldrow = 0; }                   /* Ctrl-L */
+        else if (c == 27) {                                                           /* séquences ESC */
+            int c2 = key();
+            if (c2 == '[' || c2 == 'O') {
+                int c3 = key();
+                if (c3 == 'A') {                                                      /* flèche haut */
+                    if (hidx > 0) {
+                        if (hidx == nhist) { free(saved); saved = strdup(e.buf); }
+                        ed_set(&e, hist[--hidx]);
+                    }
+                } else if (c3 == 'B') {                                               /* flèche bas */
+                    if (hidx < nhist) {
+                        hidx++;
+                        ed_set(&e, hidx == nhist ? (saved ? saved : "") : hist[hidx]);
+                    }
+                } else if (c3 == 'C') e.pos = next_cp(&e, e.pos);                     /* droite */
+                else if (c3 == 'D') e.pos = prev_cp(&e, e.pos);                       /* gauche */
+                else if (c3 == 'H') e.pos = 0;
+                else if (c3 == 'F') e.pos = e.len;
+                else if (c3 >= '0' && c3 <= '9') {
+                    int c4 = key();
+                    if (c4 == '~') {
+                        if (c3 == '3') ed_erase(&e, e.pos, next_cp(&e, e.pos));       /* Suppr */
+                        else if (c3 == '1' || c3 == '7') e.pos = 0;
+                        else if (c3 == '4' || c3 == '8') e.pos = e.len;
+                    }
+                }
+            }
+        } else if (c >= 32) {
+            char ch = (char)c;
+            ed_insert(&e, &ch, 1);
+        }
+        ed_refresh(&e);
+    }
+    free(saved);
+    raw_off();
+    return result;
+}
+
+/* renvoie NULL à la fin de fichier ; "" si interrompu */
+static char *read_line(const char *prompt) {
+    if (interactive) {
+        char *r = edit_line(prompt);
+        if (r != (char *)-1) return r;
+        fputs(prompt, stdout);                     /* repli sans édition */
+        fflush(stdout);
+    }
+    char *ln = NULL;
+    size_t cap = 0;
+    ssize_t k = getline(&ln, &cap, stdin);
+    if (k < 0) {
+        int intr = (errno == EINTR);
+        free(ln);
+        if (intr) { clearerr(stdin); return strdup(""); }
+        return NULL;
+    }
+    if (k > 0 && ln[k - 1] == '\n') ln[k - 1] = '\0';
+    return ln;
 }
 
