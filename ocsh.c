@@ -19,6 +19,7 @@
 /* [C04 · Omar] feat(jobs): processus en arrière-plan et handlers SIGCHLD / SIGINT */
 /* [C05 · Youssef] feat(exec): moteur d'exécution (fork/execvp/waitpid, pipes ->, redirections) */
 /* [C06 · Omar] feat(noms): alias utilisateur, noms bash interdits, --info à la place de --help */
+/* [C07 · Youssef] feat(variables): $VAR ${VAR} $? $! $$, export, unset, affectations VAR=valeur */
 /* [C00 · Historique] fin de l'historique -------------------------------- */
 #define _GNU_SOURCE
 #include <ctype.h>
@@ -65,6 +66,45 @@ static void b_add(buf_t *b, const char *s, size_t k) {
     b->p[b->n] = '\0';
 }
 static void b_ch(buf_t *b, char c) { b_add(b, &c, 1); }
+
+/* [C07 · Youssef] table des variables du shell (find_var, set_var, get_var, is_assign) */
+/* ---------- variables du shell ---------- */
+typedef struct { char *name, *val; int exported; } var_t;
+static var_t vars[MAXVARS];
+static int nvars = 0;
+
+static var_t *find_var(const char *n) {
+    for (int i = 0; i < nvars; i++)
+        if (!strcmp(vars[i].name, n)) return &vars[i];
+    return NULL;
+}
+
+static void set_var(const char *n, const char *v) {
+    var_t *x = find_var(n);
+    if (!x) {
+        if (nvars >= MAXVARS) { fprintf(stderr, "ocsh: trop de variables\n"); return; }
+        x = &vars[nvars++];
+        x->name = strdup(n);
+        x->val = NULL;
+        x->exported = (getenv(n) != NULL);
+    }
+    free(x->val);
+    x->val = strdup(v);
+    if (x->exported) setenv(n, v, 1);
+}
+
+static const char *get_var(const char *n) {
+    var_t *x = find_var(n);
+    if (x) return x->val;
+    const char *e = getenv(n);
+    return e ? e : "";
+}
+
+static int is_assign(const char *s) {
+    if (!(isalpha((unsigned char)*s) || *s == '_')) return 0;
+    while (isalnum((unsigned char)*s) || *s == '_') s++;
+    return *s == '=';
+}
 
 /* [C06 · Omar] alias définis par l'utilisateur (commande alias) */
 /* ---------- alias utilisateur ---------- */
@@ -190,6 +230,41 @@ static int b_osinfo(int argc, char **argv) {
     return 0;
 }
 
+/* [C07 · Youssef] builtins export et unset (synchronisés avec l'environnement) */
+static int b_export(int argc, char **argv) {
+    for (int i = 1; i < argc; i++) {
+        char *eq = strchr(argv[i], '=');
+        if (eq) {
+            char *name = strndup(argv[i], eq - argv[i]);
+            set_var(name, eq + 1);
+            var_t *x = find_var(name);
+            x->exported = 1;
+            setenv(name, eq + 1, 1);
+            free(name);
+        } else {
+            var_t *x = find_var(argv[i]);
+            if (!x) { set_var(argv[i], get_var(argv[i])); x = find_var(argv[i]); }
+            x->exported = 1;
+            setenv(argv[i], x->val, 1);
+        }
+    }
+    return 0;
+}
+
+static int b_unset(int argc, char **argv) {
+    for (int i = 1; i < argc; i++) {
+        for (int k = 0; k < nvars; k++) {
+            if (!strcmp(vars[k].name, argv[i])) {
+                free(vars[k].name); free(vars[k].val);
+                vars[k] = vars[--nvars];
+                break;
+            }
+        }
+        unsetenv(argv[i]);
+    }
+    return 0;
+}
+
 /* [C06 · Omar] builtin alias : stocke nom -> argv, résolu plus tard dans resolve() */
 static int b_alias(int argc, char **argv) {
     if (argc == 1) {
@@ -234,6 +309,9 @@ static const struct { const char *name; bfn fn; const char *help; } builtins[] =
     {"info",   b_info,   "info            affiche cette aide          (bash: help)"},
     {"past",   b_past,   "past            historique des commandes    (bash: history)"},
     {"osinfo", b_osinfo, "osinfo          informations du cours"},
+    /* [C07 · Youssef] lignes ajoutées à la table : export, unset */
+    {"export", b_export, "export V[=val]  exporte une variable"},
+    {"unset",  b_unset,  "unset V         supprime une variable"},
     /* [C06 · Omar] ligne ajoutée à la table : alias */
     {"alias",  b_alias,  "alias n=cmd     définit un alias"},
     /* [C04 · Omar] ligne ajoutée à la table : jobs */
@@ -264,6 +342,56 @@ static bfn find_builtin(const char *name) {
     for (int i = 0; i < NB; i++)
         if (!strcmp(builtins[i].name, name)) return builtins[i].fn;
     return NULL;
+}
+
+/* [C07 · Youssef] expansion : variables, ${VAR}, $?, $!, $$ (respecte les quotes simples et doubles) */
+/* ------------------------------------------------------------------ */
+/* Expansion : variables, $(...), backticks                            */
+/* ------------------------------------------------------------------ */
+static char *expand(const char *s) {
+    buf_t b = {0};
+    b_add(&b, "", 0);
+    int sq = 0, dq = 0;
+    for (size_t i = 0; s[i];) {
+        char c = s[i];
+        if (c == '\\' && !sq && s[i + 1]) { b_ch(&b, c); b_ch(&b, s[i + 1]); i += 2; continue; }
+        if (c == '\'' && !dq) { sq = !sq; b_ch(&b, c); i++; continue; }
+        if (c == '"' && !sq) { dq = !dq; b_ch(&b, c); i++; continue; }
+        if (!sq && c == '$') {
+            char nx = s[i + 1];
+            if (nx == '{') {
+                size_t j = i + 2;
+                while (s[j] && s[j] != '}') j++;
+                char *name = strndup(s + i + 2, j - i - 2);
+                const char *v = get_var(name);
+                b_add(&b, v, strlen(v));
+                free(name);
+                i = s[j] ? j + 1 : j;
+                continue;
+            }
+            if (nx == '?' || nx == '!' || nx == '$') {
+                char tmp[32];
+                int v = nx == '?' ? last_status : nx == '!' ? (int)last_bg_pid : (int)getpid();
+                snprintf(tmp, sizeof tmp, "%d", v);
+                b_add(&b, tmp, strlen(tmp));
+                i += 2;
+                continue;
+            }
+            if (isalpha((unsigned char)nx) || nx == '_') {
+                size_t j = i + 1;
+                while (isalnum((unsigned char)s[j]) || s[j] == '_') j++;
+                char *name = strndup(s + i + 1, j - i - 1);
+                const char *v = get_var(name);
+                b_add(&b, v, strlen(v));
+                free(name);
+                i = j;
+                continue;
+            }
+        }
+        b_ch(&b, c);
+        i++;
+    }
+    return b.p;
 }
 
 /* [C02 · Youssef] lexer : un token est un mot (quotes et antislash gérés) ou un opérateur ; # = commentaire */
@@ -485,7 +613,8 @@ static int run_pipeline(cmd_t *c, int n, int bg, const char *text) {
 
 /* [C05 · Youssef] execute_line : découpage, parsing des opérateurs, builtins dans le père, sinon pipeline */
 static int execute_line(const char *line) {
-    char *e = strdup(line);
+    /* [C07 · Youssef] la ligne passe par expand() avant le découpage en tokens */
+    char *e = expand(line);
     tok_t t[MAXTOK];
     int nt = tokenize(e, t, MAXTOK);
     free(e);
@@ -536,7 +665,21 @@ static int execute_line(const char *line) {
 
     for (int i = 0; i < n; i++) resolve(&cmds[i]);
 
+    /* [C07 · Youssef] affectations VAR=valeur (sans commande) traitées par le shell lui-même */
+    /* affectations VAR=valeur */
     if (n == 1 && !bg) {
+        int all = cmds[0].argc > 0;
+        for (int k = 0; k < cmds[0].argc; k++) if (!is_assign(cmds[0].argv[k])) all = 0;
+        if (all) {
+            for (int k = 0; k < cmds[0].argc; k++) {
+                char *eq = strchr(cmds[0].argv[k], '=');
+                char *name = strndup(cmds[0].argv[k], eq - cmds[0].argv[k]);
+                set_var(name, eq + 1);
+                free(name);
+            }
+            status = 0;
+            goto done;
+        }
         /* builtin dans le processus père (go, quit, export... doivent agir sur le shell) */
         bfn bi = cmds[0].argc ? find_builtin(cmds[0].argv[0]) : NULL;
         if (bi) {
