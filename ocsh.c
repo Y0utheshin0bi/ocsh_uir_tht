@@ -17,6 +17,7 @@
 /* [C02 · Youssef] feat(lexer): découpage de la ligne en tokens (mots, ->, >, >>, <, &) */
 /* [C03 · Omar] feat(builtins): go, quit, path, say, info, past, osinfo + historique + alias de commandes */
 /* [C04 · Omar] feat(jobs): processus en arrière-plan et handlers SIGCHLD / SIGINT */
+/* [C05 · Youssef] feat(exec): moteur d'exécution (fork/execvp/waitpid, pipes ->, redirections) */
 /* [C00 · Historique] fin de l'historique -------------------------------- */
 #define _GNU_SOURCE
 #include <ctype.h>
@@ -120,6 +121,12 @@ static void add_hist(const char *l) {
     if (nhist == MAXHIST) { free(hist[0]); memmove(hist, hist + 1, (MAXHIST - 1) * sizeof(char *)); nhist--; }
     hist[nhist++] = strdup(l);
 }
+
+/* [C05 · Youssef] prototype de execute_line (appelée aussi par run_script et run_capture) */
+/* ------------------------------------------------------------------ */
+/* Prototypes                                                          */
+/* ------------------------------------------------------------------ */
+static int execute_line(const char *line);
 
 /* [C03 · Omar] builtins de base : go (cd), quit (exit), path (pwd), say (echo) */
 /* ------------------------------------------------------------------ */
@@ -264,5 +271,173 @@ static int tokenize(const char *s, tok_t *t, int max) {
         t[n++] = (tok_t){b.p, T_WORD};
     }
     return n;
+}
+
+/* [C05 · Youssef] cmd_t : une commande = argv + redirections (entrée, sortie, ajout) */
+/* ------------------------------------------------------------------ */
+/* Exécution                                                           */
+/* ------------------------------------------------------------------ */
+typedef struct {
+    char *argv[MAXARGS];
+    int argc;
+    char *in, *out;
+    int app;
+} cmd_t;
+
+/* [C05 · Youssef] apply_redirs : < > >> via open + dup2 */
+static int apply_redirs(const cmd_t *c) {
+    if (c->in) {
+        int fd = open(c->in, O_RDONLY);
+        if (fd < 0) { fprintf(stderr, "ocsh: %s: %s\n", c->in, strerror(errno)); return -1; }
+        dup2(fd, STDIN_FILENO);
+        close(fd);
+    }
+    if (c->out) {
+        int fd = open(c->out, O_WRONLY | O_CREAT | (c->app ? O_APPEND : O_TRUNC), 0644);
+        if (fd < 0) { fprintf(stderr, "ocsh: %s: %s\n", c->out, strerror(errno)); return -1; }
+        dup2(fd, STDOUT_FILENO);
+        close(fd);
+    }
+    return 0;
+}
+
+/* [C05 · Youssef] status_of : code de retour d'un fils (pour $?) */
+static int status_of(int st) {
+    if (WIFEXITED(st)) return WEXITSTATUS(st);
+    if (WIFSIGNALED(st)) return 128 + WTERMSIG(st);
+    return 1;
+}
+
+/* [C05 · Youssef] run_pipeline : un fork par commande, pipes entre elles, & pour l'arrière-plan */
+static int run_pipeline(cmd_t *c, int n, int bg, const char *text) {
+    int fds[MAXCMD][2];
+    pid_t pids[MAXCMD];
+
+    for (int i = 0; i < n - 1; i++) {
+        if (pipe(fds[i]) < 0) {
+            perror("ocsh: pipe");
+            for (int k = 0; k < i; k++) { close(fds[k][0]); close(fds[k][1]); }
+            return 1;
+        }
+    }
+    fflush(NULL);
+    for (int i = 0; i < n; i++) {
+        pid_t pid = fork();
+        if (pid < 0) { perror("ocsh: fork"); pids[i] = -1; continue; }
+        if (pid == 0) {
+            /* --- processus fils --- */
+            signal(SIGCHLD, SIG_DFL);
+            if (bg) {
+                signal(SIGINT, SIG_IGN);
+                if (i == 0 && !c[i].in) {
+                    int dn = open("/dev/null", O_RDONLY);
+                    if (dn >= 0) { dup2(dn, STDIN_FILENO); close(dn); }
+                }
+            } else signal(SIGINT, SIG_DFL);
+            if (i > 0) dup2(fds[i - 1][0], STDIN_FILENO);
+            if (i < n - 1) dup2(fds[i][1], STDOUT_FILENO);
+            for (int k = 0; k < n - 1; k++) { close(fds[k][0]); close(fds[k][1]); }
+            if (apply_redirs(&c[i]) < 0) _exit(1);
+            if (c[i].argc == 0) _exit(0);
+            bfn bi = find_builtin(c[i].argv[0]);
+            if (bi) { int r = bi(c[i].argc, c[i].argv); fflush(NULL); _exit(r); }
+            execvp(c[i].argv[0], c[i].argv);
+            fprintf(stderr, "ocsh: %s: %s\n", c[i].argv[0],
+                    errno == ENOENT ? "commande introuvable" : strerror(errno));
+            _exit(errno == ENOENT ? 127 : 126);
+        }
+        pids[i] = pid;
+    }
+    for (int k = 0; k < n - 1; k++) { close(fds[k][0]); close(fds[k][1]); }
+
+    if (bg) {
+        for (int i = 0; i < n; i++) if (pids[i] > 0) add_job(pids[i], text);
+        last_bg_pid = pids[n - 1];
+        if (interactive) fprintf(stderr, "[%d]\n", (int)last_bg_pid);
+        return 0;
+    }
+    int status = 1;
+    for (int i = 0; i < n; i++) {
+        if (pids[i] < 0) continue;
+        int st;
+        while (waitpid(pids[i], &st, 0) < 0) {
+            if (errno == EINTR) continue;
+            st = 0;
+            break;
+        }
+        if (i == n - 1) status = status_of(st);
+    }
+    return status;
+}
+
+/* [C05 · Youssef] execute_line : découpage, parsing des opérateurs, builtins dans le père, sinon pipeline */
+static int execute_line(const char *line) {
+    char *e = strdup(line);
+    tok_t t[MAXTOK];
+    int nt = tokenize(e, t, MAXTOK);
+    free(e);
+    if (nt < 0) { fprintf(stderr, "ocsh: ligne trop longue\n"); return last_status = 2; }
+
+    cmd_t cmds[MAXCMD];
+    memset(cmds, 0, sizeof cmds);
+    int nc = 0, bg = 0, err = 0, status = 0;
+
+    for (int i = 0; i < nt && !err; i++) {
+        cmd_t *cur = &cmds[nc];
+        switch (t[i].op) {
+        case T_WORD:
+            if (cur->argc >= MAXARGS - 1) err = 1;
+            else cur->argv[cur->argc++] = t[i].s;
+            break;
+        case T_PIPE:
+            if (cur->argc == 0 || nc >= MAXCMD - 1) err = 1;
+            else nc++;
+            break;
+        case T_OUT: case T_APP: case T_IN: {
+            int op = t[i].op;
+            if (i + 1 >= nt || t[i + 1].op != T_WORD) { err = 1; break; }
+            i++;
+            if (op == T_IN) cur->in = t[i].s;
+            else { cur->out = t[i].s; cur->app = (op == T_APP); }
+            break;
+        }
+        case T_BG:
+            if (i != nt - 1) err = 1;
+            else bg = 1;
+            break;
+        }
+    }
+    int n = nc + 1;
+    if (!err && nc > 0 && cmds[nc].argc == 0) err = 1; /* pipe final sans commande */
+    if (err) {
+        if (err == 1) fprintf(stderr, "ocsh: erreur de syntaxe\n");
+        status = 2;
+        goto done;
+    }
+    if (n == 1 && cmds[0].argc == 0) { status = 0; goto done; }
+
+
+
+    if (n == 1 && !bg) {
+        /* builtin dans le processus père (go, quit, export... doivent agir sur le shell) */
+        bfn bi = cmds[0].argc ? find_builtin(cmds[0].argv[0]) : NULL;
+        if (bi) {
+            fflush(NULL);
+            int s0 = dup(STDIN_FILENO), s1 = dup(STDOUT_FILENO);
+            if (apply_redirs(&cmds[0]) < 0) status = 1;
+            else status = bi(cmds[0].argc, cmds[0].argv);
+            fflush(stdout);
+            dup2(s0, STDIN_FILENO);
+            dup2(s1, STDOUT_FILENO);
+            close(s0);
+            close(s1);
+            goto done;
+        }
+    }
+    status = run_pipeline(cmds, n, bg, line);
+
+done:
+    for (int i = 0; i < nt; i++) free(t[i].s);
+    return last_status = status;
 }
 
