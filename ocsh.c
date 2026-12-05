@@ -16,6 +16,7 @@
 /* [C01 · Youssef] chore: init du projet (includes, constantes, état global, buffer dynamique) */
 /* [C02 · Youssef] feat(lexer): découpage de la ligne en tokens (mots, ->, >, >>, <, &) */
 /* [C03 · Omar] feat(builtins): go, quit, path, say, info, past, osinfo + historique + alias de commandes */
+/* [C04 · Omar] feat(jobs): processus en arrière-plan et handlers SIGCHLD / SIGINT */
 /* [C00 · Historique] fin de l'historique -------------------------------- */
 #define _GNU_SOURCE
 #include <ctype.h>
@@ -62,6 +63,53 @@ static void b_add(buf_t *b, const char *s, size_t k) {
     b->p[b->n] = '\0';
 }
 static void b_ch(buf_t *b, char c) { b_add(b, &c, 1); }
+
+/* [C04 · Omar] jobs : table des processus lancés avec &, handlers SIGCHLD et SIGINT, add_job, report_jobs */
+/* ---------- jobs (processus en arrière-plan) ---------- */
+typedef struct { pid_t pid; volatile int state; int status; char text[80]; } job_t;
+static job_t jobs[MAXJOBS];       /* state: 0 libre, 1 actif, 2 terminé */
+
+static void on_chld(int sig) {
+    (void)sig;
+    int e = errno;
+    for (int i = 0; i < MAXJOBS; i++) {
+        if (jobs[i].state == 1) {
+            int st;
+            pid_t r = waitpid(jobs[i].pid, &st, WNOHANG);
+            if (r > 0) { jobs[i].status = st; jobs[i].state = 2; }
+        }
+    }
+    errno = e;
+}
+
+static void on_int(int sig) {
+    (void)sig;
+    ssize_t r = write(STDOUT_FILENO, "\n", 1);
+    (void)r;
+}
+
+static void add_job(pid_t pid, const char *text) {
+    for (int i = 0; i < MAXJOBS; i++) {
+        if (jobs[i].state == 0) {
+            jobs[i].pid = pid;
+            jobs[i].status = 0;
+            snprintf(jobs[i].text, sizeof jobs[i].text, "%s", text);
+            jobs[i].state = 1;
+            return;
+        }
+    }
+}
+
+static void report_jobs(void) {
+    on_chld(0); /* rattrape un SIGCHLD éventuellement manqué */
+    for (int i = 0; i < MAXJOBS; i++) {
+        if (jobs[i].state == 2) {
+            if (interactive)
+                fprintf(stderr, "[ocsh] processus %d terminé (%s)\n", (int)jobs[i].pid, jobs[i].text);
+            jobs[i].state = 0;
+        }
+    }
+}
 
 /* [C03 · Omar] historique des commandes (tableau borné à MAXHIST entrées) */
 /* ---------- historique ---------- */
@@ -128,6 +176,14 @@ static int b_osinfo(int argc, char **argv) {
     return 0;
 }
 
+/* [C04 · Omar] builtin jobs : liste les processus en arrière-plan */
+static int b_jobs(int argc, char **argv) {
+    (void)argc; (void)argv;
+    for (int i = 0; i < MAXJOBS; i++)
+        if (jobs[i].state == 1) printf("[%d] En cours  %s\n", (int)jobs[i].pid, jobs[i].text);
+    return 0;
+}
+
 /* [C03 · Omar] table des builtins : nom, fonction, ligne d'aide (utilisée par info et --info) */
 typedef int (*bfn)(int, char **);
 static const struct { const char *name; bfn fn; const char *help; } builtins[] = {
@@ -138,6 +194,8 @@ static const struct { const char *name; bfn fn; const char *help; } builtins[] =
     {"info",   b_info,   "info            affiche cette aide          (bash: help)"},
     {"past",   b_past,   "past            historique des commandes    (bash: history)"},
     {"osinfo", b_osinfo, "osinfo          informations du cours"},
+    /* [C04 · Omar] ligne ajoutée à la table : jobs */
+    {"jobs",   b_jobs,   "jobs            liste les processus en arrière-plan"},
 };
 #define NB ((int)(sizeof builtins / sizeof builtins[0]))
 
