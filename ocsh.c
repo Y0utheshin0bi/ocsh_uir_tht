@@ -21,6 +21,7 @@
 /* [C06 · Omar] feat(noms): alias utilisateur, noms bash interdits, --info à la place de --help */
 /* [C07 · Youssef] feat(variables): $VAR ${VAR} $? $! $$, export, unset, affectations VAR=valeur */
 /* [C08 · Omar] feat(subst): substitution de commandes $(...) et `...` */
+/* [C09 · Omar] feat(script): mode script (if / for / while) et builtin source */
 /* [C00 · Historique] fin de l'historique -------------------------------- */
 #define _GNU_SOURCE
 #include <ctype.h>
@@ -175,6 +176,8 @@ static void add_hist(const char *l) {
 /* Prototypes                                                          */
 /* ------------------------------------------------------------------ */
 static int execute_line(const char *line);
+/* [C09 · Omar] prototype de run_script (utilisée par source et par ~/.ocshrc) */
+static int run_script(const char *path);
 /* [C08 · Omar] prototype de run_capture (utilisée par expand) */
 static char *run_capture(const char *cmd);
 
@@ -302,6 +305,12 @@ static int b_jobs(int argc, char **argv) {
     return 0;
 }
 
+/* [C09 · Omar] builtin source et . : exécute un fichier de commandes */
+static int b_source(int argc, char **argv) {
+    if (argc < 2) { fprintf(stderr, "source: fichier manquant\n"); return 1; }
+    return run_script(argv[1]);
+}
+
 /* [C03 · Omar] table des builtins : nom, fonction, ligne d'aide (utilisée par info et --info) */
 typedef int (*bfn)(int, char **);
 static const struct { const char *name; bfn fn; const char *help; } builtins[] = {
@@ -319,6 +328,9 @@ static const struct { const char *name; bfn fn; const char *help; } builtins[] =
     {"alias",  b_alias,  "alias n=cmd     définit un alias"},
     /* [C04 · Omar] ligne ajoutée à la table : jobs */
     {"jobs",   b_jobs,   "jobs            liste les processus en arrière-plan"},
+    /* [C09 · Omar] lignes ajoutées à la table : source et . */
+    {"source", b_source, "source fichier  exécute un script"},
+    {".",      b_source, ".  fichier      idem source"},
 };
 #define NB ((int)(sizeof builtins / sizeof builtins[0]))
 
@@ -763,5 +775,127 @@ static int execute_line(const char *line) {
 done:
     for (int i = 0; i < nt; i++) free(t[i].s);
     return last_status = status;
+}
+
+/* [C09 · Omar] mode script : blocs if / while / for repérés par find_end et find_else */
+/* ------------------------------------------------------------------ */
+/* Mode script : if / for / while                                      */
+/* ------------------------------------------------------------------ */
+static char *trim(char *s) {
+    while (isspace((unsigned char)*s)) s++;
+    char *e = s + strlen(s);
+    while (e > s && isspace((unsigned char)e[-1])) *--e = '\0';
+    return s;
+}
+
+static int kw(const char *l, const char *k) {
+    size_t n = strlen(k);
+    return !strncmp(l, k, n) && (l[n] == '\0' || isspace((unsigned char)l[n]));
+}
+
+static void strip_kw(char *l, const char *k) {
+    size_t n = strlen(l), m = strlen(k);
+    if (n >= m && !strcmp(l + n - m, k)) {
+        char *q = l + n - m;
+        while (q > l && isspace((unsigned char)q[-1])) q--;
+        if (q > l && q[-1] == ';') q[-1] = '\0';
+    }
+}
+
+static int line_kind(char *l) {
+    if (kw(l, "if") || kw(l, "for") || kw(l, "while")) return 1;
+    if (!strcmp(l, "fi") || !strcmp(l, "done")) return -1;
+    return 0;
+}
+
+static int find_end(char **L, int i, int to) {
+    int depth = 0;
+    for (int j = i; j < to; j++) {
+        depth += line_kind(trim(L[j]));
+        if (depth == 0) return j;
+    }
+    return -1;
+}
+
+static int find_else(char **L, int i, int e) {
+    int depth = 0;
+    for (int j = i; j < e; j++) {
+        char *l = trim(L[j]);
+        if (j > i && depth == 1 && !strcmp(l, "else")) return j;
+        depth += line_kind(l);
+    }
+    return -1;
+}
+
+static int run_block(char **L, int from, int to) {
+    int st = 0;
+    for (int i = from; i < to; i++) {
+        char *l = trim(L[i]);
+        if (!*l || *l == '#' || !strcmp(l, "then") || !strcmp(l, "do")) continue;
+
+        if (kw(l, "if")) {
+            strip_kw(l, "then");
+            int e = find_end(L, i, to);
+            if (e < 0) { fprintf(stderr, "ocsh: 'if' sans 'fi'\n"); return 2; }
+            int el = find_else(L, i, e);
+            char *cond = trim(l + 2);
+            if (execute_line(cond) == 0) st = run_block(L, i + 1, el >= 0 ? el : e);
+            else if (el >= 0) st = run_block(L, el + 1, e);
+            else st = 0;
+            i = e;
+        } else if (kw(l, "while")) {
+            strip_kw(l, "do");
+            int e = find_end(L, i, to);
+            if (e < 0) { fprintf(stderr, "ocsh: 'while' sans 'done'\n"); return 2; }
+            char *cond = trim(l + 5);
+            while (execute_line(cond) == 0) st = run_block(L, i + 1, e);
+            i = e;
+        } else if (kw(l, "for")) {
+            strip_kw(l, "do");
+            int e = find_end(L, i, to);
+            if (e < 0) { fprintf(stderr, "ocsh: 'for' sans 'done'\n"); return 2; }
+            char *p = trim(l + 3);
+            char *sp = p;
+            while (*sp && !isspace((unsigned char)*sp)) sp++;
+            char *var = strndup(p, sp - p);
+            sp = trim(sp);
+            if (kw(sp, "in")) sp += 2;
+            char *ex = expand(sp);
+            tok_t t[MAXTOK];
+            int nt = tokenize(ex, t, MAXTOK);
+            free(ex);
+            for (int k = 0; k < nt; k++) {
+                if (t[k].op != T_WORD) continue;
+                set_var(var, t[k].s);
+                st = run_block(L, i + 1, e);
+            }
+            for (int k = 0; k < nt; k++) free(t[k].s);
+            free(var);
+            i = e;
+        } else {
+            st = execute_line(l);
+        }
+    }
+    return st;
+}
+
+static int run_script(const char *path) {
+    FILE *f = fopen(path, "r");
+    if (!f) { fprintf(stderr, "ocsh: %s: %s\n", path, strerror(errno)); return 1; }
+    char **L = NULL, *ln = NULL;
+    size_t cap = 0;
+    int n = 0;
+    ssize_t k;
+    while ((k = getline(&ln, &cap, f)) > 0) {
+        if (ln[k - 1] == '\n') ln[k - 1] = '\0';
+        L = realloc(L, (n + 1) * sizeof *L);
+        L[n++] = strdup(ln);
+    }
+    free(ln);
+    fclose(f);
+    int st = run_block(L, 0, n);
+    for (int i = 0; i < n; i++) free(L[i]);
+    free(L);
+    return st;
 }
 
