@@ -25,6 +25,8 @@
 /* [C10 · Youssef] feat(editeur): éditeur de ligne termios (flèches, historique, Ctrl-A/E/K/U/W/L) */
 /* [C11 · Anass] feat(prompt): prompt user@host:chemin, couleurs ANSI, ~/.ocshrc */
 /* [C12 · Omar] feat(completion): complétion Tab (commandes, fichiers, affichage en colonnes) */
+/* [C13 · Youssef] feat(main): boucle REPL, signaux, modes -c et script, expansion !! et !n */
+/* [C14 · Anass] fix(lexer): '|' refusé avec un message clair au lieu d'être pris pour un mot */
 /* [C00 · Historique] fin de l'historique -------------------------------- */
 #define _GNU_SOURCE
 #include <ctype.h>
@@ -482,7 +484,8 @@ static char *run_capture(const char *cmd) {
 /* ------------------------------------------------------------------ */
 /* Découpage (tokenizer) : mots, "->", >, >>, <, &                      */
 /* ------------------------------------------------------------------ */
-enum { T_WORD, T_PIPE, T_OUT, T_APP, T_IN, T_BG };
+/* [C14 · Anass] fix : nouveau token T_BAD pour le caractère | */
+enum { T_WORD, T_PIPE, T_OUT, T_APP, T_IN, T_BG, T_BAD };
 typedef struct { char *s; int op; } tok_t;
 
 static int tokenize(const char *s, tok_t *t, int max) {
@@ -497,10 +500,13 @@ static int tokenize(const char *s, tok_t *t, int max) {
         if (s[i] == '>') { t[n++] = (tok_t){NULL, T_OUT}; i++; continue; }
         if (s[i] == '<') { t[n++] = (tok_t){NULL, T_IN}; i++; continue; }
         if (s[i] == '&') { t[n++] = (tok_t){NULL, T_BG}; i++; continue; }
+        /* [C14 · Anass] fix : | devient un token d'erreur (au lieu d'un caractère de mot) */
+        if (s[i] == '|') { t[n++] = (tok_t){NULL, T_BAD}; i++; continue; } /* '|' interdit : on utilise -> */
         buf_t b = {0};
         b_add(&b, "", 0);
         while (s[i] && !isspace((unsigned char)s[i]) && s[i] != '<' && s[i] != '>' &&
-               s[i] != '&' && !(s[i] == '-' && s[i + 1] == '>')) {
+               /* [C14 · Anass] fix : le caractère | arrête un mot */
+               s[i] != '&' && s[i] != '|' && !(s[i] == '-' && s[i + 1] == '>')) {
             if (s[i] == '\\' && s[i + 1]) { b_ch(&b, s[i + 1]); i += 2; }
             else if (s[i] == '\'') {
                 i++;
@@ -737,6 +743,11 @@ static int execute_line(const char *line) {
         case T_BG:
             if (i != nt - 1) err = 1;
             else bg = 1;
+            break;
+        /* [C14 · Anass] fix : message clair pour | (utiliser -> pour le pipe) */
+        case T_BAD:
+            fprintf(stderr, "ocsh: '|' n'existe pas, utilisez '->' pour le pipe\n");
+            err = 2;
             break;
         }
     }
@@ -1314,3 +1325,53 @@ static void load_rc(void) {
     if (access(path, R_OK) == 0) run_script(path);
 }
 
+/* [C13 · Youssef] main : signaux, modes -c et script, boucle REPL avec !! et !n */
+int main(int argc, char **argv) {
+    struct sigaction sa;
+    memset(&sa, 0, sizeof sa);
+    sigemptyset(&sa.sa_mask);
+    sa.sa_handler = on_int;          /* pas de SA_RESTART : la lecture est interrompue */
+    sigaction(SIGINT, &sa, NULL);
+    sa.sa_handler = on_chld;
+    sa.sa_flags = SA_RESTART | SA_NOCLDSTOP;
+    sigaction(SIGCHLD, &sa, NULL);
+    signal(SIGQUIT, SIG_IGN);
+    signal(SIGTSTP, SIG_IGN);
+
+    if (argc > 2 && !strcmp(argv[1], "-c")) return execute_line(argv[2]);
+    if (argc > 1) return run_script(argv[1]);
+
+    interactive = isatty(STDIN_FILENO);
+    use_color = interactive && isatty(STDOUT_FILENO) && !getenv("NO_COLOR");
+    atexit(raw_off);
+    if (interactive) load_rc();
+
+    for (;;) {
+        report_jobs();
+        char prompt[PATH_MAX + 32];
+        make_prompt(prompt, sizeof prompt);
+        char *line = read_line(prompt);
+        if (!line) { if (interactive) putchar('\n'); break; }
+        char *l = trim(line);
+        if (!*l) { free(line); continue; }
+
+        /* expansion d'historique : !! et !n */
+        char *hl = NULL;
+        if (l[0] == '!' && (l[1] == '!' || isdigit((unsigned char)l[1]))) {
+            int idx = l[1] == '!' ? nhist : atoi(l + 1);
+            if (idx < 1 || idx > nhist) {
+                fprintf(stderr, "ocsh: !%s: événement introuvable\n", l + 1);
+                free(line);
+                continue;
+            }
+            hl = strdup(hist[idx - 1]);
+            printf("%s\n", hl);
+            l = hl;
+        }
+        add_hist(l);
+        execute_line(l);
+        free(hl);
+        free(line);
+    }
+    return last_status;
+}
